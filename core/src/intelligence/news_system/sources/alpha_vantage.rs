@@ -17,6 +17,38 @@ pub struct AlphaVantageConfig {
     pub request_interval: Duration,
 }
 
+impl AlphaVantageConfig {
+    /// Create a new validated configuration
+    /// Returns an error if API key is missing or empty
+    pub fn new() -> Result<Self, String> {
+        let api_key = std::env::var("ALPHAVANTAGE_KEY")
+            .map_err(|_| "ALPHAVANTAGE_KEY environment variable is not set".to_string())?;
+
+        if api_key.trim().is_empty() {
+            return Err("ALPHAVANTAGE_KEY environment variable is empty".to_string());
+        }
+
+        Ok(AlphaVantageConfig {
+            api_key,
+            base_url: "https://www.alphavantage.co".to_string(),
+            request_interval: Duration::from_secs(ALPHAVANTAGE_FREE_TIER_INTERVAL_SECS),
+        })
+    }
+
+    /// Create configuration with a provided API key (for testing)
+    pub fn with_api_key(api_key: String) -> Result<Self, String> {
+        if api_key.trim().is_empty() {
+            return Err("API key cannot be empty".to_string());
+        }
+
+        Ok(AlphaVantageConfig {
+            api_key,
+            base_url: "https://www.alphavantage.co".to_string(),
+            request_interval: Duration::from_secs(ALPHAVANTAGE_FREE_TIER_INTERVAL_SECS),
+        })
+    }
+}
+
 impl Default for AlphaVantageConfig {
     fn default() -> Self {
         AlphaVantageConfig {
@@ -35,17 +67,29 @@ pub struct AlphaVantageNewsSource {
 }
 
 impl AlphaVantageNewsSource {
-    pub fn new(config: AlphaVantageConfig) -> Self {
+    /// Create a new AlphaVantageNewsSource with validated configuration
+    pub fn new(config: AlphaVantageConfig) -> Result<Self, String> {
+        // Validate API key is not empty
+        if config.api_key.trim().is_empty() {
+            return Err("AlphaVantage API key is empty. Please set the ALPHAVANTAGE_KEY environment variable.".to_string());
+        }
+
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .expect("Failed to build HTTP client");
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-        AlphaVantageNewsSource {
+        Ok(AlphaVantageNewsSource {
             config,
             client,
             max_articles_per_request: 100, // Alpha Vantage free tier documentation mentions a limit of 100 articles per call.
-        }
+        })
+    }
+
+    /// Create a new instance from environment (convenience method)
+    pub fn from_env() -> Result<Self, String> {
+        let config = AlphaVantageConfig::new()?;
+        Self::new(config)
     }
 
     /// Fetch news by symbol for Alpha Vantage. Alpha Vantage's NEWS_SENTIMENT API does not support pagination.
@@ -235,6 +279,7 @@ impl NewsSource for AlphaVantageNewsSource {
             NewsError::AuthenticationError => NewsSourceError::AuthenticationError("AlphaVantage".to_string()),
             NewsError::RateLimit => NewsSourceError::RateLimitExceeded("AlphaVantage".to_string()),
             NewsError::NetworkError(msg) => NewsSourceError::Other(format!("Network error: {}", msg)),
+            NewsError::StorageError(msg) => NewsSourceError::Other(format!("Storage error: {}", msg)),
         })
     }
 
@@ -331,15 +376,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_alphavantage_source_creation() {
-        let config = AlphaVantageConfig::default();
-        let source = AlphaVantageNewsSource::new(config);
+        let config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        let source = AlphaVantageNewsSource::new(config).unwrap();
         assert_eq!(source.name(), "AlphaVantage");
     }
 
     #[tokio::test]
     async fn test_sentiment_mapping() {
-        let config = AlphaVantageConfig::default();
-        let source = AlphaVantageNewsSource::new(config);
+        let config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        let source = AlphaVantageNewsSource::new(config).unwrap();
         
         assert_eq!(source.map_sentiment_score(&1.5), 1.0); // Clamped to max
         assert_eq!(source.map_sentiment_score(&-1.5), -1.0); // Clamped to min
@@ -363,12 +408,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = AlphaVantageConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            request_interval: Duration::from_millis(0), // No delay for test
-        };
-        let source = AlphaVantageNewsSource::new(config);
+        let mut config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.request_interval = Duration::from_millis(0); // No delay for test
+        let source = AlphaVantageNewsSource::new(config).unwrap();
 
         let news = source.fetch_news("").await.unwrap();
         assert_eq!(news.len(), 1);
@@ -394,12 +437,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = AlphaVantageConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            request_interval: Duration::from_millis(0), // No delay for test
-        };
-        let source = AlphaVantageNewsSource::new(config);
+        let mut config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.request_interval = Duration::from_millis(0); // No delay for test
+        let source = AlphaVantageNewsSource::new(config).unwrap();
 
         let news = source.fetch_news_by_symbol("AAPL").await.unwrap();
         assert_eq!(news.len(), 1);
@@ -444,12 +485,10 @@ mod tests {
                 "Error Message": "Invalid API key. Please claim your free API key on our website: https://www.alphavantage.co/support/#api-key" 
             }))).mount(&mock_server).await;
 
-        let config = AlphaVantageConfig {
-            api_key: "invalid_key".to_string(),
-            base_url: mock_server.uri(),
-            request_interval: Duration::from_millis(0), // No delay for test
-        };
-        let source = AlphaVantageNewsSource::new(config);
+        let mut config = AlphaVantageConfig::with_api_key("invalid_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.request_interval = Duration::from_millis(0); // No delay for test
+        let source = AlphaVantageNewsSource::new(config).unwrap();
 
         let err = source.fetch_general_news().await.unwrap_err();
         match *err {
@@ -471,12 +510,10 @@ mod tests {
             .mount(&mock_server)
             .await;
     
-        let config = AlphaVantageConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            request_interval: Duration::from_millis(0), // No delay for test
-        };
-        let source = AlphaVantageNewsSource::new(config);
+        let mut config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.request_interval = Duration::from_millis(0); // No delay for test
+        let source = AlphaVantageNewsSource::new(config).unwrap();
     
         let news = source.fetch_general_news().await.unwrap();
         assert!(news.is_empty());
@@ -484,8 +521,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_normalize_article_missing_fields() {
-        let config = AlphaVantageConfig::default();
-        let source = AlphaVantageNewsSource::new(config);
+        let config = AlphaVantageConfig::with_api_key("test_key".to_string()).unwrap();
+        let source = AlphaVantageNewsSource::new(config).unwrap();
         
         // Article with missing title, summary, url
         let mut article = create_mock_article("Valid Title", "IBM", 0.5);

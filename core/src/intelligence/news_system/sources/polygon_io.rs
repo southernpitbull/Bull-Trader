@@ -22,6 +22,38 @@ pub struct PolygonIoConfig {
     pub websocket_url: String,
 }
 
+impl PolygonIoConfig {
+    /// Create a new validated configuration
+    /// Returns an error if API key is missing or empty
+    pub fn new() -> Result<Self, String> {
+        let api_key = std::env::var("POLYGON_IO_KEY")
+            .map_err(|_| "POLYGON_IO_KEY environment variable is not set".to_string())?;
+
+        if api_key.trim().is_empty() {
+            return Err("POLYGON_IO_KEY environment variable is empty".to_string());
+        }
+
+        Ok(PolygonIoConfig {
+            api_key,
+            base_url: "https://api.polygon.io/v2".to_string(),
+            websocket_url: "wss://socket.polygon.io/stocks".to_string(),
+        })
+    }
+
+    /// Create configuration with a provided API key (for testing)
+    pub fn with_api_key(api_key: String) -> Result<Self, String> {
+        if api_key.trim().is_empty() {
+            return Err("API key cannot be empty".to_string());
+        }
+
+        Ok(PolygonIoConfig {
+            api_key,
+            base_url: "https://api.polygon.io/v2".to_string(),
+            websocket_url: "wss://socket.polygon.io/stocks".to_string(),
+        })
+    }
+}
+
 impl Default for PolygonIoConfig {
     fn default() -> Self {
         PolygonIoConfig {
@@ -40,17 +72,29 @@ pub struct PolygonIoNewsSource {
 }
 
 impl PolygonIoNewsSource {
-    pub fn new(config: PolygonIoConfig) -> Self {
+    /// Create a new PolygonIoNewsSource with validated configuration
+    pub fn new(config: PolygonIoConfig) -> Result<Self, String> {
+        // Validate API key is not empty
+        if config.api_key.trim().is_empty() {
+            return Err("Polygon.io API key is empty. Please set the POLYGON_IO_KEY environment variable.".to_string());
+        }
+
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
-            .expect("Failed to build HTTP client");
+            .map_err(|e| format!("Failed to build HTTP client: {}", e))?;
 
-        PolygonIoNewsSource {
+        Ok(PolygonIoNewsSource {
             config,
             client,
             news_sender: None,
-        }
+        })
+    }
+
+    /// Create a new instance from environment (convenience method)
+    pub fn from_env() -> Result<Self, String> {
+        let config = PolygonIoConfig::new()?;
+        Self::new(config)
     }
 
     pub async fn connect_websocket(
@@ -454,6 +498,7 @@ impl NewsSource for PolygonIoNewsSource {
             NewsError::AuthenticationError => NewsSourceError::AuthenticationError("PolygonIo".to_string()),
             NewsError::RateLimit => NewsSourceError::RateLimitExceeded("PolygonIo".to_string()),
             NewsError::NetworkError(msg) => NewsSourceError::Other(format!("Network error: {}", msg)),
+            NewsError::StorageError(msg) => NewsSourceError::Other(format!("Storage error: {}", msg)),
         })
     }
 
@@ -545,15 +590,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_polygon_io_source_creation() {
-        let config = PolygonIoConfig::default();
-        let source = PolygonIoNewsSource::new(config);
+        let config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        let source = PolygonIoNewsSource::new(config).unwrap();
         assert_eq!(source.name(), "PolygonIo");
     }
 
     #[tokio::test]
     async fn test_normalize_article_no_ticker() {
-        let config = PolygonIoConfig::default();
-        let source = PolygonIoNewsSource::new(config);
+        let config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        let source = PolygonIoNewsSource::new(config).unwrap();
         let article = create_mock_polygon_article(
             "General Market News", 
             None, 
@@ -587,12 +632,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = PolygonIoConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            websocket_url: "ws://test.polygon.io".to_string(),
-        };
-        let source = PolygonIoNewsSource::new(config);
+        let mut config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.websocket_url = "ws://test.polygon.io".to_string();
+        let source = PolygonIoNewsSource::new(config).unwrap();
 
         let news = source.fetch_news("").await.unwrap();
         assert_eq!(news.len(), 2);
@@ -643,12 +686,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = PolygonIoConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            websocket_url: "ws://test.polygon.io".to_string(),
-        };
-        let source = PolygonIoNewsSource::new(config);
+        let mut config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.websocket_url = "ws://test.polygon.io".to_string();
+        let source = PolygonIoNewsSource::new(config).unwrap();
 
         let news = source.fetch_news_by_symbol("AAPL").await.unwrap();
         assert_eq!(news.len(), 3);
@@ -667,12 +708,9 @@ mod tests {
         // This part won't actually establish a WebSocket, but tests the error path if not handled.
         let server_uri = "ws://127.0.0.1:----/"; // A dummy, non-existent WS URL
 
-        let config = PolygonIoConfig {
-            api_key: "test_key".to_string(),
-            base_url: "https://api.polygon.io/v2".to_string(), // REST url not used here
-            websocket_url: server_uri.to_string(),
-        };
-        let mut source = PolygonIoNewsSource::new(config);
+        let mut config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        config.websocket_url = server_uri.to_string();
+        let mut source = PolygonIoNewsSource::new(config).unwrap();
         let (tx, mut rx) = mpsc::channel(100);
 
         // Attempt to connect; this will likely fail because the mock server doesn't support WS upgrade
@@ -690,12 +728,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = PolygonIoConfig {
-            api_key: "wrong_key".to_string(),
-            base_url: mock_server.uri(),
-            websocket_url: "ws://test.polygon.io".to_string(),
-        };
-        let source = PolygonIoNewsSource::new(config);
+        let mut config = PolygonIoConfig::with_api_key("wrong_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.websocket_url = "ws://test.polygon.io".to_string();
+        let source = PolygonIoNewsSource::new(config).unwrap();
 
         let error = source.fetch_general_news().await.unwrap_err();
         match *error {
@@ -713,12 +749,10 @@ mod tests {
             .mount(&mock_server)
             .await;
 
-        let config = PolygonIoConfig {
-            api_key: "test_key".to_string(),
-            base_url: mock_server.uri(),
-            websocket_url: "ws://test.polygon.io".to_string(),
-        };
-        let source = PolygonIoNewsSource::new(config);
+        let mut config = PolygonIoConfig::with_api_key("test_key".to_string()).unwrap();
+        config.base_url = mock_server.uri();
+        config.websocket_url = "ws://test.polygon.io".to_string();
+        let source = PolygonIoNewsSource::new(config).unwrap();
 
         let error = source.fetch_general_news().await.unwrap_err();
         match *error {
